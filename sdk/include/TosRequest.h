@@ -150,6 +150,12 @@ public:
     void setRequestDate(std::time_t requestDate) {
         requestDate_ = requestDate;
     }
+    bool isAllowBodyRewind() const {
+        return allowBodyRewind_;
+    }
+    void setAllowBodyRewind(bool allowBodyRewind) {
+        allowBodyRewind_ = allowBodyRewind;
+    }
 
 private:
     std::string scheme_;
@@ -171,5 +177,6 @@ private:
     uint64_t preHashCrc64ecma_ = 0;
     bool checkHighLatency_ = false;
     std::time_t requestDate_ = 0;
+    bool allowBodyRewind_ = true;
 };
 }  // namespace VolcengineTos

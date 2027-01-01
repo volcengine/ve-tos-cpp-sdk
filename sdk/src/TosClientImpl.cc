@@ -20,11 +20,15 @@
 #include "model/object/ResumableCopyPartInfo.h"
 #include "model/object/ResumableCopyCheckpoint.h"
 #include "model/acl/PolicyURLInner.h"
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <cstdio>
 #include <exception>
+#include <iomanip>
+#include <sstream>
 #include <thread>
 #include <queue>
 #include <openssl/sha.h>
@@ -1506,6 +1510,7 @@ Outcome<TosError, ModifyObjectOutput> TosClientImpl::modifyObject(const ModifyOb
     req->setCheckCrc64(enableCrcCheck);
     req->setContentLength(input.getContentLength());
     req->setFuncName(__func__);
+    req->setAllowBodyRewind(false);
     auto tosRes = roundTrip(req, 200);
     if (!tosRes.isSuccess()) {
         res.setE(tosRes.error());
@@ -1569,7 +1574,24 @@ Outcome<TosError, PutObjectV2Output> TosClientImpl::putObject(const PutObjectV2I
     SetCrc64ParmToReq(req);
     // 设置funcName
     req->setFuncName(__func__);
-    req->setContentOffset(req->getContent()->tellg());
+    int64_t initialOffset = -1;
+    if (req->getContent() != nullptr && !req->getContent()->fail() && !req->getContent()->bad()) {
+        const auto savedState = req->getContent()->rdstate();
+        try {
+            const auto pos = req->getContent()->tellg();
+            if (pos >= std::streampos(0) && !req->getContent()->fail() && !req->getContent()->bad()) {
+                initialOffset = static_cast<int64_t>(pos);
+            } else {
+                req->getContent()->clear(savedState);
+            }
+        } catch (...) {
+            try {
+                req->getContent()->clear(savedState);
+            } catch (...) {
+            }
+        }
+    }
+    req->setContentOffset(initialOffset);
     auto tosRes = roundTrip(req, 200);
     if (!tosRes.isSuccess()) {
         res.setE(tosRes.error());
@@ -3406,6 +3428,7 @@ Outcome<TosError, AppendObjectV2Output> TosClientImpl::appendObject(const Append
     SetCrc64ParmToReq(req);
     // 传递 preHashCrc64
     req->setPreHashCrc64Ecma(input.getPreHashCrc64Ecma());
+    req->setAllowBodyRewind(false);
     // 发送请求
     auto tosRes = roundTrip(req, 200);
     if (!tosRes.isSuccess()) {
@@ -4572,7 +4595,24 @@ Outcome<TosError, UploadPartV2Output> TosClientImpl::uploadPart(const UploadPart
         req->setCheckCrc64(true);
     }
     // 针对 uploadFromFile 场景，content 存在 offset
-    req->setContentOffset(req->getContent()->tellg());
+    int64_t initialOffset = -1;
+    if (req->getContent() != nullptr && !req->getContent()->fail() && !req->getContent()->bad()) {
+        const auto savedState = req->getContent()->rdstate();
+        try {
+            const auto pos = req->getContent()->tellg();
+            if (pos >= std::streampos(0) && !req->getContent()->fail() && !req->getContent()->bad()) {
+                initialOffset = static_cast<int64_t>(pos);
+            } else {
+                req->getContent()->clear(savedState);
+            }
+        } catch (...) {
+            try {
+                req->getContent()->clear(savedState);
+            } catch (...) {
+            }
+        }
+    }
+    req->setContentOffset(initialOffset);
     auto tosRes = roundTrip(req, 200);
     if (!tosRes.isSuccess()) {
         res.setE(tosRes.error());
@@ -7771,6 +7811,142 @@ bool findInCanRetryCurlErr(int curlErrCode) {
     return false;
 }
 
+namespace {
+
+constexpr uint64_t kRetryDiagLogWindowMs = 10000ULL;
+constexpr uint64_t kRetryDiagLogLimitPerWindow = 16ULL;
+
+std::string SanitizeRetryDiagField(const std::string& raw, size_t maxLen = 256) {
+    if (raw.empty()) {
+        return "-";
+    }
+    std::ostringstream out;
+    const size_t limit = raw.size() < maxLen ? raw.size() : maxLen;
+    for (size_t i = 0; i < limit; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(raw[i]);
+        if (ch == ' ') {
+            out << "%20";
+        } else if (ch == '\n') {
+            out << "\\n";
+        } else if (ch == '\r') {
+            out << "\\r";
+        } else if (ch == '\t') {
+            out << "\\t";
+        } else if (ch == '\\') {
+            out << "\\\\";
+        } else if (ch < 0x20 || ch == 0x7f) {
+            out << "\\x" << std::hex << std::setw(2) << std::setfill('0')
+                << static_cast<int>(ch) << std::dec;
+        } else {
+            out << static_cast<char>(ch);
+        }
+    }
+    if (raw.size() > maxLen) {
+        out << "...";
+    }
+    return out.str();
+}
+
+struct RetryDiagRateLimiter {
+    std::atomic<uint64_t> windowState;
+    std::atomic<uint64_t> suppressed;
+    std::atomic<uint64_t> total;
+
+    RetryDiagRateLimiter() : windowState(0), suppressed(0), total(0) {}
+
+    bool Acquire(uint64_t limitPerWindow, uint64_t* totalOut, uint64_t* suppressedOut) {
+        const uint64_t totalCount = total.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (totalOut != nullptr) {
+            *totalOut = totalCount;
+        }
+        const uint64_t nowMs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        const uint64_t window = nowMs / kRetryDiagLogWindowMs;
+        uint64_t state = windowState.load(std::memory_order_relaxed);
+        while (true) {
+            const uint64_t stateWindow = state >> 16;
+            const uint64_t emitted = state & 0xFFFFULL;
+            if (stateWindow == window && emitted >= limitPerWindow) {
+                suppressed.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            const uint64_t nextEmitted = (stateWindow == window) ? (emitted + 1) : 1;
+            const uint64_t nextState = (window << 16) | nextEmitted;
+            if (windowState.compare_exchange_weak(state, nextState, std::memory_order_relaxed)) {
+                if (suppressedOut != nullptr) {
+                    *suppressedOut = suppressed.exchange(0, std::memory_order_relaxed);
+                }
+                return true;
+            }
+        }
+    }
+};
+
+RetryDiagRateLimiter gOuterRewindFailLogLimiter;
+RetryDiagRateLimiter gRequestRetryLogLimiter;
+
+void LogOuterRewindFailure(const std::shared_ptr<TosRequest>& request,
+                           const std::shared_ptr<TosResponse>& response,
+                           const char* reason, int64_t targetOffset,
+                           const std::shared_ptr<std::iostream>& content) {
+    auto logger = LogUtils::GetLogger();
+    if (logger == nullptr || !logger->should_log(spdlog::level::warn)) {
+        return;
+    }
+    uint64_t totalCount = 0;
+    uint64_t suppressedCount = 0;
+    if (!gOuterRewindFailLogLimiter.Acquire(kRetryDiagLogLimitPerWindow, &totalCount, &suppressedCount)) {
+        return;
+    }
+    logger->warn(
+        "event=tos_sdk_upload_body_rewind_failed sdk=external source=outer_retry reason={} "
+        "operation={} method={} host={} path={} target_offset={} status_code={} curl_code={} "
+        "stream_eof={} stream_fail={} stream_bad={} total_failures={} suppressed={}",
+        reason != nullptr ? reason : "unknown",
+        request != nullptr ? SanitizeRetryDiagField(request->getFuncName()) : "-",
+        request != nullptr ? SanitizeRetryDiagField(request->getMethod()) : "-",
+        request != nullptr ? SanitizeRetryDiagField(request->getHost()) : "-",
+        request != nullptr ? SanitizeRetryDiagField(request->getPath()) : "-",
+        targetOffset,
+        response != nullptr ? response->getStatusCode() : 0,
+        response != nullptr ? response->getCurlErrCode() : 0,
+        content != nullptr ? content->eof() : false,
+        content != nullptr ? content->fail() : false,
+        content != nullptr ? content->bad() : false,
+        totalCount, suppressedCount);
+}
+
+void LogRequestRetry(const std::shared_ptr<TosRequest>& request,
+                     const std::shared_ptr<TosResponse>& response,
+                     int attempt, int maxRetry, int64_t sleepMs,
+                     const std::shared_ptr<spdlog::logger>& logger) {
+    if (logger == nullptr || !logger->should_log(spdlog::level::warn)) {
+        return;
+    }
+    uint64_t totalCount = 0;
+    uint64_t suppressedCount = 0;
+    if (!gRequestRetryLogLimiter.Acquire(kRetryDiagLogLimitPerWindow, &totalCount, &suppressedCount)) {
+        return;
+    }
+    logger->warn(
+        "event=tos_sdk_request_retry sdk=external operation={} method={} host={} path={} "
+        "attempt={} max_retry={} status_code={} curl_code={} request_id={} sleep_ms={} "
+        "total_retries={} suppressed={}",
+        request != nullptr ? SanitizeRetryDiagField(request->getFuncName()) : "-",
+        request != nullptr ? SanitizeRetryDiagField(request->getMethod()) : "-",
+        request != nullptr ? SanitizeRetryDiagField(request->getHost()) : "-",
+        request != nullptr ? SanitizeRetryDiagField(request->getPath()) : "-",
+        attempt, maxRetry,
+        response != nullptr ? response->getStatusCode() : 0,
+        response != nullptr ? response->getCurlErrCode() : 0,
+        response != nullptr ? SanitizeRetryDiagField(response->getRequestID()) : "-",
+        sleepMs, totalCount, suppressedCount);
+}
+
+}  // namespace
+
 bool TosClientImpl::checkShouldRetry(const std::shared_ptr<TosRequest>& request,
                                      const std::shared_ptr<TosResponse>& response) {
     auto resCode = response->getStatusCode();
@@ -7801,12 +7977,29 @@ bool TosClientImpl::checkShouldRetry(const std::shared_ptr<TosRequest>& request,
             return true;
         }
         if ((resCode == 429 || resCode >= 500 || curlErrShouldRetry) && findInCanRetryMethods(request->getFuncName())) {
-            if (request->getFuncName() == "putObject" || request->getFuncName() == "uploadPart") {
+            if (request->getFuncName() == "putObject" || request->getFuncName() == "uploadPart" ||
+                request->getFuncName() == "putObjectAcl") {
                 auto content_ = request->getContent();
                 if (content_ != nullptr) {
                     int64_t offset = request->getContentOffset();
-                    content_->seekg(offset, content_->beg);
-                    if (content_->bad() || content_->fail()) {
+                    if (content_->bad()) {
+                        LogOuterRewindFailure(request, response, "stream_bad", offset, content_);
+                        return false;
+                    }
+                    if (offset < 0) {
+                        LogOuterRewindFailure(request, response, "invalid_initial_offset", offset, content_);
+                        return false;
+                    }
+                    try {
+                        content_->clear(content_->rdstate() & ~std::ios::eofbit & ~std::ios::failbit);
+                        content_->seekg(offset, content_->beg);
+                        if (content_->bad() || content_->fail() ||
+                            content_->tellg() != static_cast<std::streampos>(offset)) {
+                            LogOuterRewindFailure(request, response, "seekg_failed", offset, content_);
+                            return false;
+                        }
+                    } catch (...) {
+                        LogOuterRewindFailure(request, response, "exception", offset, content_);
                         return false;
                     }
                 }
@@ -7816,7 +8009,11 @@ bool TosClientImpl::checkShouldRetry(const std::shared_ptr<TosRequest>& request,
                     // The SDK-generated parts JSON always starts at offset zero.
                     content->clear();
                     content->seekg(0, std::ios::beg);
-                    return !content->fail();
+                    if (content->fail() || content->bad()) {
+                        LogOuterRewindFailure(request, response, "seekg_failed", 0, content);
+                        return false;
+                    }
+                    return true;
                 }
             }
             return true;
@@ -7910,7 +8107,7 @@ Outcome<TosError, std::shared_ptr<TosResponse>> TosClientImpl::roundTrip(const s
             ret.setR(resp);
             ret.setSuccess(true);
             return ret;
-        } else if (checkShouldRetry(request, resp) && retry < maxRetry) {
+        } else if (retry < maxRetry && checkShouldRetry(request, resp)) {
             std::string retryInfo = "attempt=" + std::to_string(retry + 1) + "; max=" + std::to_string(maxRetry);
             request->setSingleHeader(http::HEADER_SDK_RETRY_COUNT, retryInfo);
             retrySleepTime = config_.getRetrySleepScale() * (1 << retry);
@@ -7922,6 +8119,7 @@ Outcome<TosError, std::shared_ptr<TosResponse>> TosClientImpl::roundTrip(const s
                 }
             }
             if (logger != nullptr) {
+                LogRequestRetry(request, resp, retry + 1, maxRetry, retrySleepTime, logger);
                 logger->info("http status code:{}, http error:{}, func name:{}, will retry once", resp->getStatusCode(),
                              resp->getStatusMsg(), request->getFuncName());
             }
@@ -8068,7 +8266,7 @@ Outcome<TosError, std::shared_ptr<TosResponse>> TosClientImpl::roundTrip(const s
             ret.setR(resp);
             ret.setSuccess(true);
             return ret;
-        } else if (checkShouldRetry(request, resp) && retry < maxRetry) {
+        } else if (retry < maxRetry && checkShouldRetry(request, resp)) {
             std::string retryInfo = "attempt=" + std::to_string(retry + 1) + "; max=" + std::to_string(maxRetry);
             request->setSingleHeader(http::HEADER_SDK_RETRY_COUNT, retryInfo);
             retrySleepTime = config_.getRetrySleepScale() * (1 << retry);
@@ -8080,6 +8278,7 @@ Outcome<TosError, std::shared_ptr<TosResponse>> TosClientImpl::roundTrip(const s
                 }
             }
             if (logger != nullptr) {
+                LogRequestRetry(request, resp, retry + 1, maxRetry, retrySleepTime, logger);
                 logger->info("http status code:{}, http error:{}, func name:{}, will retry once", resp->getStatusCode(),
                              resp->getStatusMsg(), request->getFuncName());
             }
@@ -8313,6 +8512,29 @@ void TosClientImpl::deleteMultiObjects(RequestBuilder& rb, const std::string& da
     res.setR(output);
 }
 void TosClientImpl::putObject(const std::shared_ptr<TosRequest>& req, Outcome<TosError, PutObjectOutput>& res) {
+    if (req != nullptr) {
+        if (req->getFuncName().empty()) {
+            req->setFuncName("putObject");
+        }
+        int64_t initialOffset = -1;
+        if (req->getContent() != nullptr && !req->getContent()->fail() && !req->getContent()->bad()) {
+            const auto savedState = req->getContent()->rdstate();
+            try {
+                const auto pos = req->getContent()->tellg();
+                if (pos >= std::streampos(0) && !req->getContent()->fail() && !req->getContent()->bad()) {
+                    initialOffset = static_cast<int64_t>(pos);
+                } else {
+                    req->getContent()->clear(savedState);
+                }
+            } catch (...) {
+                try {
+                    req->getContent()->clear(savedState);
+                } catch (...) {
+                }
+            }
+        }
+        req->setContentOffset(initialOffset);
+    }
     auto tosRes = roundTrip(req, 200);
     if (!tosRes.isSuccess()) {
         res.setE(tosRes.error());
@@ -8336,6 +8558,9 @@ void TosClientImpl::putObject(const std::shared_ptr<TosRequest>& req, Outcome<To
     res.setR(output);
 }
 void TosClientImpl::appendObject(const std::shared_ptr<TosRequest>& req, Outcome<TosError, AppendObjectOutput>& res) {
+    if (req != nullptr) {
+        req->setAllowBodyRewind(false);
+    }
     auto tosRes = roundTrip(req, 200);
     if (!tosRes.isSuccess()) {
         res.setE(tosRes.error());

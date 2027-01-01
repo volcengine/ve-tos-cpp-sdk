@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -22,8 +23,12 @@
 
 #include "TosClientImpl.h"
 #include "TosClientV2.h"
+#include "curl/curl.h"
 #include "external/json/json.hpp"
 #include "model/object/UploadFileCheckpointV2.h"
+#include "spdlog/sinks/ostream_sink.h"
+#include "utils/LogUtils.h"
+#include "utils/crc64.h"
 
 namespace VolcengineTos {
 class TosClientImplTestPeer {
@@ -1274,6 +1279,324 @@ TEST_F(SyncErrorPropagationTest, RealConnectionFailureReachesUploadFileCaller) {
     EXPECT_EQ(7, result.error().getCurlErrCode()) << result.error().getMessage();
     EXPECT_EQ(-1, result.error().getStatusCode());
     EXPECT_TRUE(result.error().isClientError());
+}
+
+class LoopbackDeadKeepAliveServer {
+public:
+    explicit LoopbackDeadKeepAliveServer(bool expectSecondUpload) : expectSecondUpload_(expectSecondUpload) {
+        listenFd_ = socket(AF_INET, SOCK_STREAM, 0);
+        EXPECT_GE(listenFd_, 0);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        EXPECT_EQ(0, bind(listenFd_, reinterpret_cast<sockaddr*>(&address), sizeof(address)));
+        EXPECT_EQ(0, listen(listenFd_, 4));
+        socklen_t len = sizeof(address);
+        EXPECT_EQ(0, getsockname(listenFd_, reinterpret_cast<sockaddr*>(&address), &len));
+        port_ = ntohs(address.sin_port);
+
+        thread_ = std::thread([this] {
+            const int first = accept(listenFd_, nullptr, nullptr);
+            if (first < 0)
+                return;
+            ++acceptedConnections_;
+            std::string warmup;
+            char buffer[4096];
+            while (warmup.find("\r\n\r\n") == std::string::npos) {
+                const ssize_t got = recv(first, buffer, sizeof(buffer), 0);
+                if (got <= 0)
+                    break;
+                warmup.append(buffer, static_cast<size_t>(got));
+            }
+            const std::string warmResp =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nx-tos-request-id: warm-1\r\nConnection: keep-alive\r\n\r\n";
+            (void)send(first, warmResp.data(), warmResp.size(), 0);
+
+            // Read the reused upload request on Connection 1, then close with FIN and 0 response bytes.
+            std::string dropped;
+            size_t headerEnd = std::string::npos;
+            size_t contentLen = 0;
+            while (true) {
+                const ssize_t got = recv(first, buffer, sizeof(buffer), 0);
+                if (got <= 0)
+                    break;
+                dropped.append(buffer, static_cast<size_t>(got));
+                if (headerEnd == std::string::npos) {
+                    headerEnd = dropped.find("\r\n\r\n");
+                    if (headerEnd != std::string::npos) {
+                        contentLen = parseContentLength(dropped.substr(0, headerEnd));
+                    }
+                }
+                if (headerEnd != std::string::npos && dropped.size() >= headerEnd + 4 + contentLen)
+                    break;
+            }
+            shutdown(first, SHUT_WR);
+            close(first);
+
+            if (!expectSecondUpload_)
+                return;
+
+            const int second = accept(listenFd_, nullptr, nullptr);
+            if (second < 0)
+                return;
+            ++acceptedConnections_;
+            std::string raw;
+            size_t secondHeaderEnd = std::string::npos;
+            size_t secondLen = 0;
+            while (true) {
+                const ssize_t got = recv(second, buffer, sizeof(buffer), 0);
+                if (got <= 0)
+                    break;
+                raw.append(buffer, static_cast<size_t>(got));
+                if (secondHeaderEnd == std::string::npos) {
+                    secondHeaderEnd = raw.find("\r\n\r\n");
+                    if (secondHeaderEnd != std::string::npos) {
+                        secondLen = parseContentLength(raw.substr(0, secondHeaderEnd));
+                    }
+                }
+                if (secondHeaderEnd != std::string::npos && raw.size() >= secondHeaderEnd + 4 + secondLen)
+                    break;
+            }
+            std::string body;
+            if (secondHeaderEnd != std::string::npos) {
+                body = raw.substr(secondHeaderEnd + 4, secondLen);
+                std::lock_guard<std::mutex> lock(mutex_);
+                replayedBody_ = body;
+            }
+            const uint64_t crc = CRC64::CalcCRC(0, const_cast<char*>(body.data()), body.size());
+            const std::string okResp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"rewound-etag\"\r\n"
+                                       "x-tos-request-id: req-rewound\r\nx-tos-hash-crc64ecma: " +
+                                       std::to_string(crc) + "\r\nConnection: close\r\n\r\n";
+            (void)send(second, okResp.data(), okResp.size(), 0);
+            close(second);
+        });
+    }
+
+    ~LoopbackDeadKeepAliveServer() {
+        stop();
+    }
+
+    void stop() {
+        if (listenFd_ >= 0) {
+            shutdown(listenFd_, SHUT_RDWR);
+            close(listenFd_);
+            listenFd_ = -1;
+        }
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    std::string endpoint() const {
+        return "http://localhost:" + std::to_string(port_);
+    }
+
+    int acceptedConnections() const {
+        return acceptedConnections_.load();
+    }
+
+    std::string replayedBody() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return replayedBody_;
+    }
+
+private:
+    static size_t parseContentLength(const std::string& headers) {
+        for (const char* key : {"Content-Length:", "content-length:"}) {
+            const auto pos = headers.find(key);
+            if (pos != std::string::npos) {
+                return static_cast<size_t>(std::strtoull(headers.c_str() + pos + 15, nullptr, 10));
+            }
+        }
+        return 0;
+    }
+
+    bool expectSecondUpload_ = true;
+    int listenFd_ = -1;
+    uint16_t port_ = 0;
+    std::atomic<int> acceptedConnections_{0};
+    mutable std::mutex mutex_;
+    std::string replayedBody_;
+    std::thread thread_;
+};
+
+TEST_F(SyncErrorPropagationTest, DeadKeepAliveRewindsSeekablePutAndUploadPartWithExactCrc64) {
+    ScopedNoProxy noProxy;
+    InitializeClient();
+
+    const std::string prefix = "unwanted-prefix:";
+    std::string payload(64 * 1024, '\0');
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<char>('A' + (i % 26));
+    }
+
+    // 1. PutObjectV2 from non-zero stream offset with CRC64 enabled.
+    {
+        LoopbackDeadKeepAliveServer server(true);
+        ClientConfig config;
+        config.maxConnections = 1;
+        config.maxRetryCount = 0;
+        config.enableCRC = true;
+        config.isCustomDomain = true;
+        TosClientImpl realClient(server.endpoint(), "cn-beijing", StaticCredentials("ak", "sk"), config);
+        TosClientImplTestPeer::allowLocalTestPort(realClient);
+
+        ASSERT_TRUE(realClient.headBucket(HeadBucketV2Input("b")).isSuccess());
+        auto stream = std::make_shared<std::stringstream>(prefix + payload);
+        stream->seekg(static_cast<std::streamoff>(prefix.size()), std::ios::beg);
+        PutObjectV2Input putIn("b", "k", stream);
+        putIn.setContentLength(static_cast<int64_t>(payload.size()));
+        const auto out = realClient.putObject(putIn);
+        server.stop();
+        ASSERT_TRUE(out.isSuccess()) << out.error().getMessage();
+        EXPECT_EQ(2, server.acceptedConnections());
+        EXPECT_EQ(payload, server.replayedBody());
+    }
+
+    // 2. UploadPartV2 from non-zero stream offset with CRC64 enabled.
+    {
+        LoopbackDeadKeepAliveServer server(true);
+        ClientConfig config;
+        config.maxConnections = 1;
+        config.maxRetryCount = 0;
+        config.enableCRC = true;
+        config.isCustomDomain = true;
+        TosClientImpl realClient(server.endpoint(), "cn-beijing", StaticCredentials("ak", "sk"), config);
+        TosClientImplTestPeer::allowLocalTestPort(realClient);
+
+        ASSERT_TRUE(realClient.headBucket(HeadBucketV2Input("b")).isSuccess());
+        auto stream = std::make_shared<std::stringstream>(prefix + payload);
+        stream->seekg(static_cast<std::streamoff>(prefix.size()), std::ios::beg);
+        UploadPartV2Input partIn("b", "k", "uid-1", static_cast<int64_t>(payload.size()), 1, stream);
+        auto outCrc = std::make_shared<uint64_t>(0);
+        const auto out = realClient.uploadPart(partIn, outCrc);
+        server.stop();
+        ASSERT_TRUE(out.isSuccess()) << out.error().getMessage();
+        EXPECT_EQ(2, server.acceptedConnections());
+        EXPECT_EQ(payload, server.replayedBody());
+    }
+}
+
+TEST_F(SyncErrorPropagationTest, DeadKeepAliveDisablesSilentReplayForNonIdempotentAppend) {
+    ScopedNoProxy noProxy;
+    InitializeClient();
+    LoopbackDeadKeepAliveServer server(false);
+
+    ClientConfig config;
+    config.maxConnections = 1;
+    config.maxRetryCount = 2;
+    config.enableCRC = true;
+    config.isCustomDomain = true;
+    TosClientImpl realClient(server.endpoint(), "cn-beijing", StaticCredentials("ak", "sk"), config);
+    TosClientImplTestPeer::allowLocalTestPort(realClient);
+
+    ASSERT_TRUE(realClient.headBucket(HeadBucketV2Input("b")).isSuccess());
+    // Set bucket type via custom-domain FNS fallback: test V1 appendObject directly (no headBucket probe).
+    auto appendStream = std::make_shared<std::stringstream>("append-delta-bytes");
+    const auto out = realClient.appendObject("b", "k", appendStream, 0);
+    server.stop();
+    ASSERT_FALSE(out.isSuccess());
+    EXPECT_TRUE(out.error().getCurlErrCode() == CURLE_SEND_FAIL_REWIND ||
+                out.error().getCurlErrCode() == CURLE_READ_ERROR)
+            << "unexpected curl error code: " << out.error().getCurlErrCode();
+    EXPECT_EQ(1, server.acceptedConnections());
+    EXPECT_TRUE(server.replayedBody().empty());
+}
+
+TEST_F(SyncErrorPropagationTest, OuterRetryRewindsEofStreamsAndRejectsBadStreams) {
+    const std::string prefix = "header:";
+    const std::string payload = "exact-payload-after-eof-and-503";
+    const uint64_t expectedCrc = CRC64::CalcCRC(0, const_cast<char*>(payload.data()), payload.size());
+
+    ClientConfig retryCfg;
+    retryCfg.maxRetryCount = 2;
+    retryCfg.enableCRC = true;
+    TosClientImpl retryClient("https://unit-test.invalid", "cn-beijing", StaticCredentials("ak", "sk"), retryCfg);
+    TosClientImplTestPeer::setTransport(retryClient, transport);
+
+    int attempts = 0;
+    std::vector<std::string> observedBodies;
+    transport->handler = [&](const std::shared_ptr<TosRequest>& req) {
+        ++attempts;
+        auto content = req->getContent();
+        std::string buf(payload.size() + 32, '\0');
+        // Intentionally read past EOF so both eofbit and failbit are set.
+        content->read(&buf[0], static_cast<std::streamsize>(buf.size()));
+        observedBodies.push_back(buf.substr(0, static_cast<size_t>(content->gcount())));
+        if (attempts == 1) {
+            return response(http::otherErr, "", CURLE_RECV_ERROR);
+        }
+        if (attempts == 2) {
+            return serverError(503, "ServiceUnavailable");
+        }
+        auto ok = response(200, "");
+        ok->setHeaders({{"x-tos-request-id", "req-ok"},
+                        {"ETag", "\"etag-ok\""},
+                        {"x-tos-hash-crc64ecma", std::to_string(expectedCrc)}});
+        ok->setHashCrc64Result(expectedCrc);
+        return ok;
+    };
+
+    auto putStream = std::make_shared<std::stringstream>(prefix + payload);
+    putStream->seekg(static_cast<std::streamoff>(prefix.size()), std::ios::beg);
+    PutObjectV2Input putIn("bucket-name", "object-key", putStream);
+    putIn.setContentLength(static_cast<int64_t>(payload.size()));
+    const auto putOut = retryClient.putObject(putIn);
+    ASSERT_TRUE(putOut.isSuccess()) << putOut.error().getMessage();
+    EXPECT_EQ(3, attempts);
+    ASSERT_EQ(3u, observedBodies.size());
+    EXPECT_EQ(payload, observedBodies[0]);
+    EXPECT_EQ(payload, observedBodies[1]);
+    EXPECT_EQ(payload, observedBodies[2]);
+
+    // Corrupted stream (badbit) must never retry.
+    attempts = 0;
+    observedBodies.clear();
+    transport->handler = [&](const std::shared_ptr<TosRequest>& req) {
+        ++attempts;
+        req->getContent()->setstate(std::ios::badbit);
+        return response(http::otherErr, "", CURLE_RECV_ERROR);
+    };
+    auto badStream = std::make_shared<std::stringstream>(payload);
+    PutObjectV2Input badIn("bucket-name", "object-key", badStream);
+    EXPECT_FALSE(retryClient.putObject(badIn).isSuccess());
+    EXPECT_EQ(1, attempts);
+
+    // Structured retry & outer-rewind-failure logs must be emitted at WARN level without leaking queries.
+    std::ostringstream logStream;
+    auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(logStream);
+    auto testLogger = std::make_shared<spdlog::logger>("sync-retry-diag", sink);
+    testLogger->set_level(spdlog::level::warn);
+    auto prevLogger = LogUtils::SetLogger(testLogger);
+    struct RestoreLogger {
+        std::shared_ptr<spdlog::logger> prev;
+        ~RestoreLogger() {
+            LogUtils::SetLogger(std::move(prev));
+        }
+    } restore{prevLogger};
+
+    attempts = 0;
+    transport->handler = [&](const std::shared_ptr<TosRequest>& req) {
+        ++attempts;
+        if (attempts == 1) {
+            auto r = serverError(503, "ServiceUnavailable");
+            r->setHeaders({{"x-tos-request-id", "req-retry-503"}});
+            return r;
+        }
+        req->getContent()->setstate(std::ios::badbit);
+        return response(http::otherErr, "", CURLE_RECV_ERROR);
+    };
+    auto diagStream = std::make_shared<std::stringstream>(payload);
+    PutObjectV2Input diagIn("bucket-name", "diag key", diagStream);
+    EXPECT_FALSE(retryClient.putObject(diagIn).isSuccess());
+    EXPECT_EQ(2, attempts);
+    testLogger->flush();
+    const std::string logs = logStream.str();
+    EXPECT_NE(std::string::npos, logs.find("event=tos_sdk_request_retry"));
+    EXPECT_NE(std::string::npos, logs.find("operation=putObject"));
+    EXPECT_NE(std::string::npos, logs.find("request_id=req-retry-503"));
+    EXPECT_NE(std::string::npos, logs.find("event=tos_sdk_upload_body_rewind_failed"));
+    EXPECT_NE(std::string::npos, logs.find("source=outer_retry reason=stream_bad"));
 }
 #endif
 }  // namespace

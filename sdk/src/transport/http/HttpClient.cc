@@ -1,8 +1,13 @@
 #include <iostream>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
+#include <iomanip>
 #include <limits>
 #include <set>
+#include <sstream>
 #include <utility>
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -34,6 +39,8 @@ struct ResourceManager {
     uint64_t sendCrc64Value;
     uint64_t recvCrc64Value;
     std::shared_ptr<RateLimiter> rateLimiter;
+    uint64_t initCrc64Value;
+    std::streampos initialBodyPos;
     //    std::shared_ptr<DataConsumeCallBack> callBack;
 };
 
@@ -331,6 +338,216 @@ static void processHandler(const DataTransferStatusChange& handler, int64_t cons
     handler(data);
 }
 
+namespace {
+
+constexpr uint64_t kUploadDiagLogWindowMs = 10000ULL;
+constexpr uint64_t kUploadDiagLogLimitPerWindow = 16ULL;
+
+std::string SanitizeUploadDiagField(const std::string& raw, size_t maxLen = 256) {
+    if (raw.empty()) {
+        return "-";
+    }
+    std::ostringstream out;
+    const size_t limit = raw.size() < maxLen ? raw.size() : maxLen;
+    for (size_t i = 0; i < limit; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(raw[i]);
+        if (ch == ' ') {
+            out << "%20";
+        } else if (ch == '\n') {
+            out << "\\n";
+        } else if (ch == '\r') {
+            out << "\\r";
+        } else if (ch == '\t') {
+            out << "\\t";
+        } else if (ch == '\\') {
+            out << "\\\\";
+        } else if (ch < 0x20 || ch == 0x7f) {
+            out << "\\x" << std::hex << std::setw(2) << std::setfill('0')
+                << static_cast<int>(ch) << std::dec;
+        } else {
+            out << static_cast<char>(ch);
+        }
+    }
+    if (raw.size() > maxLen) {
+        out << "...";
+    }
+    return out.str();
+}
+
+struct UploadDiagRateLimiter {
+    std::atomic<uint64_t> windowState;
+    std::atomic<uint64_t> suppressed;
+    std::atomic<uint64_t> total;
+
+    UploadDiagRateLimiter() : windowState(0), suppressed(0), total(0) {}
+
+    bool Acquire(uint64_t limitPerWindow, uint64_t* totalOut, uint64_t* suppressedOut) {
+        const uint64_t totalCount = total.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (totalOut != nullptr) {
+            *totalOut = totalCount;
+        }
+        const uint64_t nowMs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        const uint64_t window = nowMs / kUploadDiagLogWindowMs;
+        uint64_t state = windowState.load(std::memory_order_relaxed);
+        while (true) {
+            const uint64_t stateWindow = state >> 16;
+            const uint64_t emitted = state & 0xFFFFULL;
+            if (stateWindow == window && emitted >= limitPerWindow) {
+                suppressed.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            const uint64_t nextEmitted = (stateWindow == window) ? (emitted + 1) : 1;
+            const uint64_t nextState = (window << 16) | nextEmitted;
+            if (windowState.compare_exchange_weak(state, nextState, std::memory_order_relaxed)) {
+                if (suppressedOut != nullptr) {
+                    *suppressedOut = suppressed.exchange(0, std::memory_order_relaxed);
+                }
+                return true;
+            }
+        }
+    }
+};
+
+UploadDiagRateLimiter gUploadRewindOkLogLimiter;
+UploadDiagRateLimiter gUploadRewindFailLogLimiter;
+UploadDiagRateLimiter gUploadReadAbortLogLimiter;
+
+void LogUploadRewindSuccess(const ResourceManager& resourceMan, int64_t priorSentBytes) {
+    auto logger = LogUtils::GetLogger();
+    if (logger == nullptr || !logger->should_log(spdlog::level::warn)) {
+        return;
+    }
+    uint64_t totalCount = 0;
+    uint64_t suppressedCount = 0;
+    if (!gUploadRewindOkLogLimiter.Acquire(kUploadDiagLogLimitPerWindow, &totalCount, &suppressedCount)) {
+        return;
+    }
+    auto* req = resourceMan.httpReq;
+    logger->warn(
+        "event=tos_sdk_upload_body_rewound sdk=external operation={} method={} host={} path={} "
+        "rewind_offset={} prior_sent_bytes={} content_length={} crc64_reset={} "
+        "total_rewinds={} suppressed={}",
+        req != nullptr ? SanitizeUploadDiagField(req->operation()) : "-",
+        req != nullptr ? SanitizeUploadDiagField(req->method()) : "-",
+        req != nullptr ? SanitizeUploadDiagField(req->url().host()) : "-",
+        req != nullptr ? SanitizeUploadDiagField(req->url().path()) : "-",
+        static_cast<long long>(resourceMan.initialBodyPos), priorSentBytes, resourceMan.total,
+        resourceMan.enableCrc64, totalCount, suppressedCount);
+}
+
+void LogUploadRewindFailure(const ResourceManager* resourceMan, const char* reason,
+                            const std::shared_ptr<std::iostream>& content) {
+    auto logger = LogUtils::GetLogger();
+    if (logger == nullptr || !logger->should_log(spdlog::level::warn)) {
+        return;
+    }
+    uint64_t totalCount = 0;
+    uint64_t suppressedCount = 0;
+    if (!gUploadRewindFailLogLimiter.Acquire(kUploadDiagLogLimitPerWindow, &totalCount, &suppressedCount)) {
+        return;
+    }
+    auto* req = resourceMan != nullptr ? resourceMan->httpReq : nullptr;
+    logger->warn(
+        "event=tos_sdk_upload_body_rewind_failed sdk=external source=libcurl_seek reason={} "
+        "operation={} method={} host={} path={} target_offset={} prior_sent_bytes={} "
+        "content_length={} stream_eof={} stream_fail={} stream_bad={} "
+        "total_failures={} suppressed={}",
+        reason != nullptr ? reason : "unknown",
+        req != nullptr ? SanitizeUploadDiagField(req->operation()) : "-",
+        req != nullptr ? SanitizeUploadDiagField(req->method()) : "-",
+        req != nullptr ? SanitizeUploadDiagField(req->url().host()) : "-",
+        req != nullptr ? SanitizeUploadDiagField(req->url().path()) : "-",
+        resourceMan != nullptr ? static_cast<long long>(resourceMan->initialBodyPos) : -1LL,
+        resourceMan != nullptr ? resourceMan->send : 0,
+        resourceMan != nullptr ? resourceMan->total : -1,
+        content != nullptr ? content->eof() : false,
+        content != nullptr ? content->fail() : false,
+        content != nullptr ? content->bad() : false,
+        totalCount, suppressedCount);
+}
+
+void LogUploadReadAborted(const ResourceManager* resourceMan, const char* reason, size_t lastReadBytes,
+                          const std::shared_ptr<std::iostream>& content) {
+    auto logger = LogUtils::GetLogger();
+    if (logger == nullptr || !logger->should_log(spdlog::level::warn)) {
+        return;
+    }
+    uint64_t totalCount = 0;
+    uint64_t suppressedCount = 0;
+    if (!gUploadReadAbortLogLimiter.Acquire(kUploadDiagLogLimitPerWindow, &totalCount, &suppressedCount)) {
+        return;
+    }
+    auto* req = resourceMan != nullptr ? resourceMan->httpReq : nullptr;
+    logger->warn(
+        "event=tos_sdk_upload_body_read_aborted sdk=external reason={} operation={} method={} "
+        "host={} path={} expected_bytes={} transferred_bytes={} last_read_bytes={} "
+        "stream_eof={} stream_fail={} stream_bad={} total_aborts={} suppressed={}",
+        reason != nullptr ? reason : "unknown",
+        req != nullptr ? SanitizeUploadDiagField(req->operation()) : "-",
+        req != nullptr ? SanitizeUploadDiagField(req->method()) : "-",
+        req != nullptr ? SanitizeUploadDiagField(req->url().host()) : "-",
+        req != nullptr ? SanitizeUploadDiagField(req->url().path()) : "-",
+        resourceMan != nullptr ? resourceMan->total : -1,
+        resourceMan != nullptr ? resourceMan->send : 0,
+        lastReadBytes,
+        content != nullptr ? content->eof() : false,
+        content != nullptr ? content->fail() : false,
+        content != nullptr ? content->bad() : false,
+        totalCount, suppressedCount);
+}
+
+}  // namespace
+
+static int seekBody(void* userdata, curl_off_t offset, int origin) try {
+    auto* resourceMan = static_cast<ResourceManager*>(userdata);
+    if (resourceMan == nullptr || resourceMan->httpReq == nullptr) {
+        return CURL_SEEKFUNC_FAIL;
+    }
+    if (origin != SEEK_SET || offset != 0) {
+        return CURL_SEEKFUNC_CANTSEEK;
+    }
+    std::shared_ptr<std::iostream>& content = resourceMan->httpReq->Body();
+    if (content == nullptr) {
+        LogUploadRewindFailure(resourceMan, "null_stream", content);
+        return CURL_SEEKFUNC_FAIL;
+    }
+    if (resourceMan->initialBodyPos == std::streampos(-1)) {
+        LogUploadRewindFailure(resourceMan, "unseekable_initial_pos", content);
+        return CURL_SEEKFUNC_FAIL;
+    }
+    if (content->bad()) {
+        LogUploadRewindFailure(resourceMan, "stream_bad_before_seek", content);
+        return CURL_SEEKFUNC_FAIL;
+    }
+    content->clear(content->rdstate() & ~std::ios::eofbit & ~std::ios::failbit);
+    content->seekg(resourceMan->initialBodyPos);
+    if (content->bad() || content->fail() || content->tellg() != resourceMan->initialBodyPos) {
+        LogUploadRewindFailure(resourceMan, "seekg_failed", content);
+        return CURL_SEEKFUNC_FAIL;
+    }
+    const int64_t priorSentBytes = resourceMan->send;
+    resourceMan->send = 0;
+    resourceMan->sendCrc64Value = resourceMan->initCrc64Value;
+    resourceMan->recvCrc64Value = resourceMan->initCrc64Value;
+    resourceMan->firstRecv = true;
+    if (resourceMan->dataTransferType == 3) {
+        resourceMan->dataTransferType = 2;
+    }
+    LogUploadRewindSuccess(*resourceMan, priorSentBytes);
+    return CURL_SEEKFUNC_OK;
+} catch (...) {
+    auto* resourceMan = static_cast<ResourceManager*>(userdata);
+    std::shared_ptr<std::iostream> emptyStream;
+    LogUploadRewindFailure(resourceMan, "exception",
+                           (resourceMan != nullptr && resourceMan->httpReq != nullptr)
+                               ? resourceMan->httpReq->Body()
+                               : emptyStream);
+    return CURL_SEEKFUNC_FAIL;
+}
+
 static size_t sendBody(char* ptr, size_t size, size_t nmemb, void* data) try {
     auto* resourceMan = static_cast<ResourceManager*>(data);
 
@@ -365,7 +582,11 @@ static size_t sendBody(char* ptr, size_t size, size_t nmemb, void* data) try {
         return CURL_READFUNC_ABORT;
     }
     if (content == nullptr) {
-        return resourceMan->total > 0 ? CURL_READFUNC_ABORT : 0;
+        if (resourceMan->total > 0) {
+            LogUploadReadAborted(resourceMan, "null_stream", 0, content);
+            return CURL_READFUNC_ABORT;
+        }
+        return 0;
     }
 
     auto rateLimiter = resourceMan->rateLimiter;
@@ -388,11 +609,17 @@ static size_t sendBody(char* ptr, size_t size, size_t nmemb, void* data) try {
     content->read(ptr, static_cast<std::streamsize>(read));
     const std::streamsize count = content->gcount();
     if (count < 0 || static_cast<uintmax_t>(count) > read || content->bad() || (content->fail() && !content->eof())) {
+        LogUploadReadAborted(resourceMan, "stream_read_error",
+                             (count > 0 && static_cast<uintmax_t>(count) <= read) ? static_cast<size_t>(count) : 0,
+                             content);
         return CURL_READFUNC_ABORT;
     }
     const size_t got = static_cast<size_t>(count);
     if ((resourceMan->total > 0 && got < read) ||
         got > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)() - resourceMan->send)) {
+        LogUploadReadAborted(resourceMan,
+                             (resourceMan->total > 0 && got < read) ? "unexpected_eof_truncated" : "transfer_overflow",
+                             got, content);
         return CURL_READFUNC_ABORT;
     }
 
@@ -412,6 +639,12 @@ static size_t sendBody(char* ptr, size_t size, size_t nmemb, void* data) try {
     return got;
 } catch (...) {
     // User streams and progress handlers must not unwind through libcurl.
+    auto* resourceMan = static_cast<ResourceManager*>(data);
+    std::shared_ptr<std::iostream> emptyStream;
+    LogUploadReadAborted(resourceMan, "exception", 0,
+                         (resourceMan != nullptr && resourceMan->httpReq != nullptr)
+                             ? resourceMan->httpReq->Body()
+                             : emptyStream);
     return CURL_READFUNC_ABORT;
 }
 
@@ -835,9 +1068,28 @@ std::shared_ptr<HttpResponse> HttpClient::doRequest(const std::shared_ptr<HttpRe
     auto rateLimiter = request->getRateLimiter();
     bool checkCrc64 = request->isCheckCrc64();
     uint64_t initCRC64 = request->getPreHashCrc64Ecma();
+    std::streampos initialBodyPos = std::streampos(-1);
+    auto& requestBody = request->Body();
+    if (request->allowBodyRewind() && requestBody != nullptr && !requestBody->fail() && !requestBody->bad()) {
+        const auto savedState = requestBody->rdstate();
+        try {
+            initialBodyPos = requestBody->tellg();
+            if (initialBodyPos < std::streampos(0) || requestBody->fail() || requestBody->bad()) {
+                initialBodyPos = std::streampos(-1);
+                requestBody->clear(savedState);
+            }
+        } catch (...) {
+            initialBodyPos = std::streampos(-1);
+            try {
+                requestBody->clear(savedState);
+            } catch (...) {
+            }
+        }
+    }
     ResourceManager resourceMan = {this,       curl,      request.get(),  response.get(), 0,
                                    -1,         true,      processHandler, userData,       1,
-                                   checkCrc64, initCRC64, initCRC64,      rateLimiter};
+                                   checkCrc64, initCRC64, initCRC64,      rateLimiter,    initCRC64,
+                                   initialBodyPos};
 
     resourceMan.total = request->getContentLength();
 
@@ -889,6 +1141,13 @@ std::shared_ptr<HttpResponse> HttpClient::doRequest(const std::shared_ptr<HttpRe
 
     curl_easy_setopt(curl, CURLOPT_READDATA, &resourceMan);
     curl_easy_setopt(curl, CURLOPT_READFUNCTION, sendBody);
+    if (initialBodyPos != std::streampos(-1)) {
+        curl_easy_setopt(curl, CURLOPT_SEEKDATA, &resourceMan);
+        curl_easy_setopt(curl, CURLOPT_SEEKFUNCTION, seekBody);
+    } else {
+        curl_easy_setopt(curl, CURLOPT_SEEKDATA, nullptr);
+        curl_easy_setopt(curl, CURLOPT_SEEKFUNCTION, nullptr);
+    }
 
     curl_slist* dnsRemoveList = nullptr;
     // 使用缓存 dns

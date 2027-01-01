@@ -1,5 +1,14 @@
 ## Release Note
 
+### 2027.1.1 Version 2.6.33
+- fix: 同步上传在复用空闲断开连接（注册 `CURLOPT_SEEKFUNCTION`）及外层重试（清理 `eofbit/failbit`）时精确回卷可定位输入流至初始偏移并同步重置流式 CRC64 与发送计数；对 `appendObject`、`modifyObject` 等非幂等请求显式禁用自动回卷。
+- feat: 补充上传流断连回卷恢复、回卷失败、外层重试及读取提前结束中止的结构化窗口限频与脱敏诊断日志。
+
+### 2026.12.28 Version 2.6.32
+- fix: `CompleteMultipartUpload` 外层重试时重放请求体流，避免重试发送空正文导致服务端解析失败。
+- fix: 断点拷贝保留源对象元数据与历史 checkpoint 路径格式兼容性；上传分片 checkpoint 头文件显式包含定宽整数类型以兼容高版本编译器。
+- feat: 同步 HTTP 耗时诊断日志补充本地源端口信息。
+
 ### 2026.10.29 Version 2.6.31
 - fix: TosResponse 显式包含定宽整数头文件，避免 GCC 15 标准库减少间接头文件引用后编译失败。
 - fix: CMake 构建策略兼容 CMake 4，保留原最低版本要求，并兼容测试依赖 GoogleTest 1.8.1 的旧策略声明。

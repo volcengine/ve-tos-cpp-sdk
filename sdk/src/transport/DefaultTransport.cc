@@ -46,6 +46,8 @@ std::shared_ptr<TosResponse> DefaultTransport::roundTrip(const std::shared_ptr<T
     httpReq->setCheckCrc64(request->isCheckCrc64());
     httpReq->setPreHashCrc64Ecma(request->getPreHashCrc64Ecma());
     httpReq->setCheckHighLatency(request->isCheckHighLatency());
+    httpReq->setAllowBodyRewind(request->isAllowBodyRewind());
+    httpReq->setOperation(request->getFuncName());
     auto httpResp = client_->doRequest(httpReq);
     auto res = std::make_shared<TosResponse>(httpResp->Body());
     res->setStatusCode(httpResp->statusCode());

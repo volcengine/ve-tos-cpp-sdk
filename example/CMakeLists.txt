@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.1...3.10)
 project(ve-tos-cpp-sdk-example
-        VERSION 2.6.31
+        VERSION 2.6.33
         LANGUAGES CXX)
 
 function(ve_tos_link_example target)

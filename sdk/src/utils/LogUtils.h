@@ -42,6 +42,11 @@ public:
     static std::shared_ptr<spdlog::logger> GetLogger() {
         return instance()->getLogger();
     }
+    static std::shared_ptr<spdlog::logger> SetLogger(std::shared_ptr<spdlog::logger> logger) {
+        auto old = instance()->logger_;
+        instance()->logger_ = std::move(logger);
+        return old;
+    }
     static void SetLoggerLevel(LogLevel loglevel) {
         instance()->setLogLevel(loglevel);
     }
@@ -60,6 +65,9 @@ private:
         return logger_;
     }
     void setLogLevel(LogLevel level) {
+        if (logger_ == nullptr) {
+            return;
+        }
         // debug< info< warn< error< critical  日志信息低于设置的级别时,不予显示
         if (level == LogDebug) {
             logger_->set_level(spdlog::level::debug);

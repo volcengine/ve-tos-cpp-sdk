@@ -142,6 +142,18 @@ public:
     void setIsChunked(bool value) {
         isChunked_ = value;
     }
+    bool allowBodyRewind() const {
+        return allowBodyRewind_;
+    }
+    void setAllowBodyRewind(bool value) {
+        allowBodyRewind_ = value;
+    }
+    const std::string& operation() const {
+        return operation_;
+    }
+    void setOperation(const std::string& operation) {
+        operation_ = operation;
+    }
 
 private:
     std::string method_;
@@ -161,5 +173,7 @@ private:
     int64_t not_send_util_ms_ = 0;
     time_t requestDate_ = 0;
     bool isChunked_ = false;
+    bool allowBodyRewind_ = true;
+    std::string operation_;
 };
 }  // namespace VolcengineTos
